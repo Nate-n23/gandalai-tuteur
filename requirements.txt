@@ -1,0 +1,10 @@
+# Versions testées avec Python 3.13 (celui de Debian 13).
+fastapi==0.162.0
+uvicorn[standard]==0.54.0
+httpx==0.28.1
+python-multipart==0.0.33
+pymupdf==2.1
+python-docx==1.2.0
+python-pptx==1.0.2
+qdrant-client==1.20.0
+python-dotenv==1.2.4

@@ -46,7 +46,16 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_course ON messages(course_id);
+CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id, created_at);
 """
+
+# Colonnes ajoutées après la première version : ajoutées à la volée sur une base existante.
+MIGRATIONS = {
+    "messages": {
+        "status": "TEXT",          # réponse : done, stopped ou error
+        "duration_ms": "INTEGER",  # durée de la réponse, de la question au dernier mot
+    },
+}
 
 COURSE_FIELDS = (
     "id, user_id, title, filename, ext, file_sha256, size_bytes, status, progress, "
@@ -63,6 +72,11 @@ class Database:
         self.lock = threading.Lock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            for table, columns in MIGRATIONS.items():
+                existing = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+                for name, decl in columns.items():
+                    if name not in existing:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
             self.conn.commit()
 
     def _exec(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
@@ -94,6 +108,23 @@ class Database:
 
     def get_user(self, user_id: int) -> dict | None:
         return self._one("SELECT id, username, created_at FROM users WHERE id = ?", (user_id,))
+
+    def set_password(self, user_id: int, pw_hash: str, salt: str) -> None:
+        self._exec("UPDATE users SET pw_hash = ?, salt = ? WHERE id = ?", (pw_hash, salt, user_id))
+        self._exec("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+    def delete_user(self, user_id: int) -> None:
+        self._exec("DELETE FROM messages WHERE user_id = ?", (user_id,))
+        self._exec("DELETE FROM users WHERE id = ?", (user_id,))
+
+    def list_users(self) -> list[dict]:
+        return self._all(
+            "SELECT u.id, u.username, u.created_at, "
+            "(SELECT COUNT(*) FROM courses c WHERE c.user_id = u.id) AS courses, "
+            "(SELECT COUNT(*) FROM messages m WHERE m.user_id = u.id AND m.role = 'user') AS questions, "
+            "(SELECT MAX(m.created_at) FROM messages m WHERE m.user_id = u.id) AS last_activity "
+            "FROM users u ORDER BY u.username"
+        )
 
     # Sessions
     def create_session(self, token: str, user_id: int) -> None:
@@ -138,6 +169,9 @@ class Database:
         row = self._one("SELECT COUNT(*) AS n FROM courses WHERE user_id = ?", (user_id,))
         return int(row["n"]) if row else 0
 
+    def all_courses(self) -> list[dict]:
+        return self._all(f"SELECT {COURSE_FIELDS} FROM courses ORDER BY created_at")
+
     def list_courses_with_status(self, statuses: tuple[str, ...]) -> list[dict]:
         marks = ",".join("?" for _ in statuses)
         return self._all(
@@ -156,18 +190,50 @@ class Database:
 
     # Historique
     def add_message(self, course_id: str, user_id: int, role: str, content: str,
-                    sources: list | None = None) -> int:
+                    sources: list | None = None, status: str | None = None,
+                    duration_ms: int | None = None) -> int:
         cur = self._exec(
-            "INSERT INTO messages (course_id, user_id, role, content, sources, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO messages (course_id, user_id, role, content, sources, created_at, status, duration_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (course_id, user_id, role, content, json.dumps(sources, ensure_ascii=False) if sources else None,
-             time.time()),
+             time.time(), status, duration_ms),
         )
         return int(cur.lastrowid)
 
+    def questions_since(self, user_id: int, since: float) -> list[float]:
+        """Heures (horodatage) des questions posées par l'étudiant depuis « since », de la plus ancienne à la plus récente."""
+        rows = self._all(
+            "SELECT created_at FROM messages WHERE user_id = ? AND role = 'user' AND created_at > ? "
+            "ORDER BY created_at",
+            (user_id, since),
+        )
+        return [r["created_at"] for r in rows]
+
+    def stats(self, since: float) -> dict:
+        one = lambda sql, p=(): (self._one(sql, p) or {}).get("n") or 0  # noqa: E731
+        by_status = {r["status"]: r["n"] for r in self._all("SELECT status, COUNT(*) AS n FROM courses GROUP BY status")}
+        durations = [r["duration_ms"] for r in self._all(
+            "SELECT duration_ms FROM messages WHERE role = 'assistant' AND status = 'done' "
+            "AND duration_ms IS NOT NULL AND created_at > ? ORDER BY duration_ms", (since,))]
+        return {
+            "users": one("SELECT COUNT(*) AS n FROM users"),
+            "active_users": one("SELECT COUNT(DISTINCT user_id) AS n FROM messages WHERE created_at > ?", (since,)),
+            "courses": by_status,
+            "questions": one("SELECT COUNT(*) AS n FROM messages WHERE role = 'user'"),
+            "questions_recent": one(
+                "SELECT COUNT(*) AS n FROM messages WHERE role = 'user' AND created_at > ?", (since,)),
+            "stopped_recent": one(
+                "SELECT COUNT(*) AS n FROM messages WHERE role = 'assistant' AND status = 'stopped' "
+                "AND created_at > ?", (since,)),
+            "errors_recent": one(
+                "SELECT COUNT(*) AS n FROM messages WHERE role = 'assistant' AND status = 'error' "
+                "AND created_at > ?", (since,)),
+            "durations_ms": durations,
+        }
+
     def list_messages(self, course_id: str) -> list[dict]:
         rows = self._all(
-            "SELECT id, role, content, sources, created_at FROM messages WHERE course_id = ? ORDER BY id",
+            "SELECT id, role, content, sources, created_at, status FROM messages WHERE course_id = ? ORDER BY id",
             (course_id,),
         )
         for r in rows:

@@ -11,6 +11,9 @@
     currentId: null,
     pollTimer: null,
     streaming: false,
+    controller: null,
+    askingCourse: null,
+    stopping: false,
     mode: "login",
     pendingDelete: null,
   };
@@ -436,9 +439,26 @@
 
   function setStreaming(on) {
     state.streaming = on;
-    $("#send").disabled = on;
+    state.stopping = false;
     $("#question").disabled = on;
-    $("#send span").textContent = on ? "Réponse…" : "Envoyer";
+    $("#send").hidden = on;
+    $("#stop").hidden = !on;
+    $("#stop").disabled = false;
+  }
+
+  const thinking = (text) => `<span class="thinking"><span class="dots"><i></i><i></i><i></i></span>${esc(text)}</span>`;
+  const note = (text, warn = false) => `<p class="answer-note${warn ? " is-warn" : ""}">${icon(warn ? "alert" : "info")}<span>${esc(text)}</span></p>`;
+
+  async function stopAnswer() {
+    if (!state.streaming || state.stopping) return;
+    state.stopping = true;
+    $("#stop").disabled = true;
+    try {
+      await api(`/api/courses/${state.askingCourse}/stop`, { method: "POST" });
+    } catch (_) {
+      // Serveur injoignable : on coupe la connexion, ce qui arrête aussi la réponse côté serveur.
+      if (state.controller) state.controller.abort();
+    }
   }
 
   async function ask(question) {
@@ -449,19 +469,23 @@
     addUserMessage(question);
     const wrap = addBotMessage();
     const answerEl = wrap.querySelector(".answer");
-    answerEl.innerHTML = '<span class="thinking"><span class="dots"><i></i><i></i><i></i></span>Le tuteur cherche dans votre cours…</span>';
+    answerEl.innerHTML = thinking("Le tuteur cherche dans votre cours…");
     scrollToBottom(true);
     setStreaming(true);
+    state.askingCourse = courseId;
+    state.controller = new AbortController();
 
     let text = "";
     let frame = null;
-    const paint = () => { frame = null; answerEl.innerHTML = renderMarkdown(text); scrollToBottom(); };
+    let notes = "";
+    const paint = () => { frame = null; answerEl.innerHTML = renderMarkdown(text) + notes; scrollToBottom(); };
 
     try {
       const res = await fetch(`/api/courses/${courseId}/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${state.token}` },
         body: JSON.stringify({ question }),
+        signal: state.controller.signal,
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -478,6 +502,7 @@
         while ((cut = buffer.indexOf("\n\n")) >= 0) {
           const block = buffer.slice(0, cut);
           buffer = buffer.slice(cut + 2);
+          if (block.startsWith(":")) continue; // signal d'attente du serveur
           let event = "message", data = "";
           for (const line of block.split("\n")) {
             if (line.startsWith("event: ")) event = line.slice(7);
@@ -486,10 +511,24 @@
           const payload = data ? JSON.parse(data) : null;
           if (event === "sources") {
             wrap._sources = payload || [];
-            answerEl.innerHTML = '<span class="thinking"><span class="dots"><i></i><i></i><i></i></span>Passages trouvés. Rédaction de la réponse…</span>';
+            answerEl.innerHTML = thinking("Passages trouvés. Rédaction de la réponse…");
+          } else if (event === "queue") {
+            const n = payload.ahead;
+            answerEl.innerHTML = thinking(n === 1
+              ? "Passages trouvés. Une question d'un autre étudiant passe avant la vôtre…"
+              : `Passages trouvés. ${n} questions passent avant la vôtre…`);
+          } else if (event === "writing") {
+            answerEl.innerHTML = thinking("Rédaction de la réponse…");
           } else if (event === "token") {
             text += payload;
             if (!frame) frame = requestAnimationFrame(paint);
+          } else if (event === "replace") {
+            text = payload.answer;
+          } else if (event === "done") {
+            if (payload.removed_citations) notes += note("Le tuteur avait cité des pages qu'il n'a pas consultées : ces renvois ont été retirés.");
+            if (!payload.cited && !payload.refusal && text.trim()) notes += note("Cette réponse ne cite aucune page du cours : vérifiez-la avant de vous en servir.", true);
+          } else if (event === "stopped") {
+            text = text.trim() ? `${text}\n\n*Réponse arrêtée.*` : "*Réponse arrêtée avant la rédaction.*";
           } else if (event === "error") {
             throw new Error(payload && payload.detail ? payload.detail : "Erreur pendant la réponse.");
           }
@@ -501,10 +540,15 @@
       renderSources(wrap);
     } catch (e) {
       if (frame) cancelAnimationFrame(frame);
-      answerEl.classList.add("is-error");
-      answerEl.innerHTML = (text ? renderMarkdown(text) : "") + `<p>${icon("alert")} ${esc(e.message)}</p>`;
+      if (e.name === "AbortError") {
+        answerEl.innerHTML = renderMarkdown(text.trim() ? `${text}\n\n*Réponse arrêtée.*` : "*Réponse arrêtée avant la rédaction.*");
+      } else {
+        answerEl.classList.add("is-error");
+        answerEl.innerHTML = (text ? renderMarkdown(text) : "") + `<p>${icon("alert")} ${esc(e.message)}</p>`;
+      }
       renderSources(wrap);
     } finally {
+      state.controller = null;
       setStreaming(false);
       $("#question").focus();
       scrollToBottom();
@@ -551,6 +595,7 @@
     q.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); }
     });
+    $("#stop").addEventListener("click", stopAnswer);
     $("#composer").addEventListener("submit", (e) => {
       e.preventDefault();
       const text = q.value.trim();

@@ -1,17 +1,22 @@
 """Tests de bout en bout avec un faux modèle (aucun Ollama nécessaire)."""
+import asyncio
 import hashlib
 import json
 import math
 import re
+import threading
+import time
 
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
+from app.answering import AnswerQueue
 from app.chunking import split_text
 from app.config import Settings
 from app.llm import ThinkFilter
 from app.main import create_app
+from app.rag import check_citations, recent_turns, strip_citations
 
 PAGES = [
     "Chapitre 1. Le protocole TCP. TCP est un protocole de transport fiable orienté connexion. "
@@ -27,6 +32,11 @@ class FakeLLM:
     """Vecteurs par sac de mots haché ; réponse qui cite le premier extrait."""
 
     DIM = 256
+
+    def __init__(self):
+        self.delay = 0.0        # pause entre deux morceaux de réponse (tests d'arrêt et de file d'attente)
+        self.pieces = 3         # nombre de morceaux quand delay > 0
+        self.last_messages = []
 
     def _vec(self, text: str) -> list[float]:
         v = [0.0] * self.DIM
@@ -48,8 +58,14 @@ class FakeLLM:
         return {"reachable": True, "chat_model_ready": True, "embed_model_ready": True, "models": []}
 
     async def chat_stream(self, messages):
+        self.last_messages = messages
         content = messages[-1]["content"]
         label = re.search(r"\[Extrait 1 — ([^\]]+)\]", content)
+        if self.delay:
+            for i in range(self.pieces):
+                await asyncio.sleep(self.delay)
+                yield f"mot{i} "
+            return
         for piece in ["Selon ", "le cours ", f"[{label.group(1) if label else '?'}]."]:
             yield piece
 
@@ -69,9 +85,11 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("QDRANT_URL", "")
     monkeypatch.setenv("CHUNK_CHARS", "400")
     monkeypatch.setenv("TOP_K", "3")
-    app = create_app(Settings(), llm=FakeLLM())
+    llm = FakeLLM()
+    app = create_app(Settings(), llm=llm)
     with TestClient(app) as c:
         c.app_state = app.state
+        c.app_state_llm = llm
         yield c
 
 
@@ -89,9 +107,33 @@ def upload(client, headers, path, name=None):
 def parse_sse(body: str):
     events = []
     for block in body.strip().split("\n\n"):
+        if block.startswith(":"):
+            continue  # commentaire envoyé pendant l'attente
         lines = dict(line.split(": ", 1) for line in block.split("\n") if ": " in line)
         events.append((lines["event"], json.loads(lines["data"])))
     return events
+
+
+def ready_course(client, headers, tmp_path, name="cours.pdf"):
+    pdf = tmp_path / name
+    make_pdf(pdf, PAGES)
+    course = upload(client, headers, pdf).json()
+    client.app_state.worker.wait_idle()
+    return course["id"]
+
+
+def ask(client, headers, course_id, question, **extra):
+    r = client.post(f"/api/courses/{course_id}/ask", headers=headers, json={"question": question, **extra})
+    return r, (parse_sse(r.text) if r.status_code == 200 else [])
+
+
+def wait_until(condition, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
 
 
 def test_parcours_complet(client, tmp_path):
@@ -196,3 +238,121 @@ def test_decoupage():
     assert len(chunks) > 5
     assert all(len(c) <= 300 for c in chunks)
     assert split_text("   ") == []
+
+
+def test_question_de_suivi(client, tmp_path):
+    alice = register(client, "alice")
+    course_id = ready_course(client, alice, tmp_path)
+    llm = client.app_state_llm
+    ask(client, alice, course_id, "Comment fonctionne le routage OSPF ?")
+
+    _, events = ask(client, alice, course_id, "Et ensuite ?")
+    # Le modèle reçoit l'échange précédent, sans ses renvois de pages.
+    roles = [m["role"] for m in llm.last_messages]
+    assert roles == ["system", "user", "assistant", "user"]
+    assert llm.last_messages[1]["content"] == "Comment fonctionne le routage OSPF ?"
+    assert "[p." not in llm.last_messages[2]["content"]
+    # La recherche tient compte de la question précédente : la page sur OSPF ressort.
+    sources = events[0][1]
+    assert max(sources, key=lambda s: s["score"])["label"] == "p. 2"
+
+    ask(client, alice, course_id, "Et ensuite ?", with_history=False)
+    assert [m["role"] for m in llm.last_messages] == ["system", "user"]
+
+
+def test_controle_des_citations():
+    sources = [{"kind": "page", "number": 2}, {"kind": "page", "number": 4}]
+    text = "OSPF [p. 2]. Dijkstra [p. 9]. Les deux [p. 2, p. 9]. Plage [p. 4-6]."
+    cleaned, removed, kept = check_citations(text, sources)
+    assert cleaned == "OSPF [p. 2]. Dijkstra. Les deux [p. 2]. Plage [p. 4]."
+    assert (removed, kept) == (3, 3)
+
+    slides = [{"kind": "slide", "number": 3}]
+    assert check_citations("Vu [diapo 3] et [diapo 8].", slides) == ("Vu [diapo 3] et.", 1, 1)
+    assert strip_citations("Réponse [p. 3] finale [p. 4, p. 5].") == "Réponse finale."
+
+    history = recent_turns([
+        {"role": "user", "content": "Q1"}, {"role": "assistant", "content": "R1 [p. 2]", "status": "done"},
+        {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "R2", "status": "stopped"},
+        {"role": "user", "content": "Q3"}, {"role": "assistant", "content": "R3", "status": None},
+    ], turns=2)
+    assert history == [{"question": "Q1", "answer": "R1"}, {"question": "Q3", "answer": "R3"}]
+
+
+def test_file_attente():
+    async def scenario():
+        q = AnswerQueue(slots=1)
+        t1, t2, t3 = q.join(), q.join(), q.join()
+        assert [a async for a in q.wait_turn(t1)] == []   # place libre : passe tout de suite
+        positions = {t2: [], t3: []}
+
+        async def waiter(t):
+            async for ahead in q.wait_turn(t):
+                positions[t].append(ahead)
+
+        tasks = [asyncio.create_task(waiter(t2)), asyncio.create_task(waiter(t3))]
+        await asyncio.sleep(0.01)
+        assert positions == {t2: [1], t3: [2]}
+        q.leave(t1)
+        await asyncio.wait_for(tasks[0], 1)
+        await asyncio.sleep(0.01)
+        assert positions[t3] == [2, 1]
+        q.leave(t2)
+        await asyncio.wait_for(tasks[1], 1)
+        q.leave(t3)
+        assert q.snapshot() == {"slots": 1, "active": 0, "waiting": 0}
+
+    asyncio.run(scenario())
+
+
+def test_arreter_une_reponse(client, tmp_path):
+    alice = register(client, "alice")
+    course_id = ready_course(client, alice, tmp_path)
+    llm = client.app_state_llm
+    llm.delay, llm.pieces = 0.1, 200
+    result = {}
+    thread = threading.Thread(target=lambda: result.update(r=ask(client, alice, course_id, "OSPF ?")))
+    thread.start()
+    assert wait_until(lambda: client.app_state.running)
+    time.sleep(0.3)
+
+    # Une seule question à la fois par étudiant.
+    second, _ = ask(client, alice, course_id, "DNS ?")
+    assert second.status_code == 409
+
+    assert client.post(f"/api/courses/{course_id}/stop", headers=alice).json() == {"stopped": True}
+    thread.join(5)
+    assert not thread.is_alive()
+    events = [e for e, _ in result["r"][1]]
+    assert "stopped" in events and "done" not in events
+    history = client.get(f"/api/courses/{course_id}/messages", headers=alice).json()
+    assert history[-1]["status"] == "stopped"
+    assert history[-1]["content"].endswith("*Réponse arrêtée.*")
+    assert client.app_state.answers.snapshot()["active"] == 0
+
+
+def test_file_attente_entre_etudiants(client, tmp_path):
+    alice, bob = register(client, "alice"), register(client, "bob")
+    course_a = ready_course(client, alice, tmp_path, "a.pdf")
+    course_b = ready_course(client, bob, tmp_path, "b.pdf")
+    llm = client.app_state_llm
+    llm.delay, llm.pieces = 0.05, 10
+    results = {}
+    t1 = threading.Thread(target=lambda: results.update(a=ask(client, alice, course_a, "OSPF ?")))
+    t1.start()
+    assert wait_until(lambda: client.app_state.answers.snapshot()["active"] == 1)
+    results["b"] = ask(client, bob, course_b, "DNS ?")
+    t1.join(5)
+    queue_events = [d for e, d in results["b"][1] if e == "queue"]
+    assert queue_events and queue_events[0]["ahead"] == 1
+    assert [e for e, _ in results["b"][1]][-1] == "done"
+
+
+def test_quota_de_questions(client, tmp_path):
+    alice = register(client, "alice")
+    course_id = ready_course(client, alice, tmp_path)
+    client.app_state.settings.max_questions_per_hour = 2
+    assert ask(client, alice, course_id, "OSPF ?")[0].status_code == 200
+    assert ask(client, alice, course_id, "DNS ?")[0].status_code == 200
+    third, _ = ask(client, alice, course_id, "TCP ?")
+    assert third.status_code == 429 and "Réessayez dans" in third.json()["detail"]

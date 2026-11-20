@@ -1,8 +1,10 @@
 """API du tuteur GANDAL et service de l'interface web."""
+import asyncio
 import hashlib
 import json
 import logging
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,13 +16,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__
+from .answering import AnswerQueue
 from .auth import check_password, check_username, hash_password, new_token, session_expired, verify_password
 from .config import BASE_DIR, Settings
 from .db import Database
 from .extract import ALLOWED_EXTENSIONS
 from .ingest import IngestWorker
 from .llm import LLMUnavailable, OllamaClient
-from .rag import build_messages, order_by_location, source_from_hit
+from .rag import (
+    build_messages, check_citations, is_refusal, order_by_location, recent_turns, select_top, source_from_hit,
+)
 from .store import VectorStore
 
 log = logging.getLogger("tuteur")
@@ -34,6 +39,13 @@ class Credentials(BaseModel):
 
 class Question(BaseModel):
     question: str
+    # False : la question est traitée seule, sans les échanges précédents (utilisé par l'évaluation).
+    with_history: bool = True
+
+
+# Pendant l'attente, un commentaire SSE est envoyé à cet intervalle (secondes) : il garde la connexion
+# ouverte et permet de remarquer qu'un étudiant a fermé la page.
+HEARTBEAT_SECONDS = 3.0
 
 
 def course_view(c: dict) -> dict:
@@ -63,6 +75,9 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
     store = VectorStore(settings)
     llm = llm or OllamaClient(settings)
     worker = IngestWorker(db, store, llm, settings)
+    answers = AnswerQueue(settings.max_parallel_answers)
+    # Question en cours pour chaque étudiant : (identifiant du cours, tâche qui rédige la réponse).
+    running: dict[int, tuple[str, asyncio.Task]] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -75,6 +90,7 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
 
     app = FastAPI(title="GANDAL · Tuteur", version=__version__, lifespan=lifespan)
     app.state.settings, app.state.db, app.state.store, app.state.worker = settings, db, store, worker
+    app.state.answers, app.state.running = answers, running
 
     # --- authentification -------------------------------------------------
     def current_user(authorization: str | None = Header(default=None)) -> dict:
@@ -112,6 +128,7 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
             "embed_model": settings.embed_model,
             "ollama": ollama,
             "vector_store": "qdrant-serveur" if settings.qdrant_url else "qdrant-embarque",
+            "answers": answers.snapshot(),
         }
 
     @app.get("/api/config")
@@ -227,6 +244,81 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
         return db.list_messages(course_id)
 
     # --- questions ----------------------------------------------------------
+    def check_quota(user_id: int) -> None:
+        limit = settings.max_questions_per_hour
+        if limit <= 0:
+            return
+        recent = db.questions_since(user_id, time.time() - 3600)
+        if len(recent) < limit:
+            return
+        wait_min = max(1, int((recent[0] + 3600 - time.time()) // 60) + 1)
+        raise HTTPException(
+            429, f"Vous avez posé {limit} questions en une heure, le maximum. "
+                 f"Réessayez dans {wait_min} min."
+        )
+
+    async def search(question: str, history: list[dict], user_id: int, course_id: str) -> list[dict]:
+        # Pour une question de suivi (« et la suivante ? »), on cherche aussi avec la question précédente.
+        queries = [question]
+        if history:
+            queries.append(f"{history[-1]['question']}\n{question}")
+        vectors = await llm.aembed(queries)
+        hits: list[dict] = []
+        for vector in vectors:
+            hits += await run_in_threadpool(store.search, vector, user_id, course_id, settings.top_k)
+        return order_by_location([source_from_hit(h) for h in select_top(hits, settings.top_k)])
+
+    async def answer_job(course: dict, user_id: int, question: str, history: list[dict],
+                         out: asyncio.Queue) -> None:
+        course_id = course["id"]
+        started = time.monotonic()
+        parts: list[str] = []
+        sources: list[dict] = []
+        outcome = "error"
+        ticket = None
+        db.add_message(course_id, user_id, "user", question)
+        try:
+            sources = await search(question, history, user_id, course_id)
+            out.put_nowait(("sources", sources))
+            ticket = answers.join()
+            async for ahead in answers.wait_turn(ticket):
+                out.put_nowait(("queue", {"ahead": ahead}))
+            out.put_nowait(("writing", {}))
+            messages = build_messages(course["title"], question, sources, history)
+            async for piece in llm.chat_stream(messages):
+                parts.append(piece)
+                out.put_nowait(("token", piece))
+            answer = "".join(parts).strip()
+            cleaned, removed, kept = check_citations(answer, sources)
+            if cleaned != answer:
+                out.put_nowait(("replace", {"answer": cleaned}))
+            parts = [cleaned]
+            outcome = "done"
+            out.put_nowait(("done", {
+                "cited": kept > 0, "refusal": is_refusal(cleaned), "removed_citations": removed,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            }))
+        except asyncio.CancelledError:
+            outcome = "stopped"
+            out.put_nowait(("stopped", {}))
+            raise
+        except LLMUnavailable as exc:
+            out.put_nowait(("error", {"detail": f"{exc} Prévenez l'équipe IA si le problème continue."}))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Erreur pendant une question")
+            out.put_nowait(("error", {"detail": f"Erreur inattendue : {exc}"}))
+        finally:
+            if ticket is not None:
+                answers.leave(ticket)
+            answer = "".join(parts).strip()
+            if outcome == "stopped":
+                answer = check_citations(answer, sources)[0].strip()
+                answer = f"{answer}\n\n*Réponse arrêtée.*" if answer else "*Réponse arrêtée avant la rédaction.*"
+            if answer:
+                db.add_message(course_id, user_id, "assistant", answer, sources, status=outcome,
+                               duration_ms=int((time.monotonic() - started) * 1000))
+            out.put_nowait(None)
+
     @app.post("/api/courses/{course_id}/ask")
     async def ask(course_id: str, body: Question, user: dict = Depends(current_user)):
         course = own_course(course_id, user)
@@ -237,35 +329,54 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
             raise HTTPException(422, "Question trop longue : 2 000 caractères au maximum.")
         if course["status"] != "ready":
             raise HTTPException(409, "Ce cours n'est pas encore prêt. Attendez la fin du traitement.")
+        user_id = user["id"]
+        current = running.get(user_id)
+        if current and not current[1].done():
+            raise HTTPException(
+                409, "Une de vos questions est déjà en cours. Attendez la réponse ou arrêtez-la avant d'en poser une autre."
+            )
+        check_quota(user_id)
+
+        history = recent_turns(db.list_messages(course_id), settings.history_turns) if body.with_history else []
+        out: asyncio.Queue = asyncio.Queue()
+        task = asyncio.create_task(answer_job(course, user_id, question, history, out))
+        running[user_id] = (course_id, task)
+
+        def forget(t: asyncio.Task) -> None:
+            if running.get(user_id, (None, None))[1] is t:
+                running.pop(user_id, None)
+
+        task.add_done_callback(forget)
 
         async def events():
-            answer_parts: list[str] = []
-            sources: list[dict] = []
-            db.add_message(course_id, user["id"], "user", question)
             try:
-                [qvec] = await llm.aembed([question])
-                hits = await run_in_threadpool(store.search, qvec, user["id"], course_id, settings.top_k)
-                sources = order_by_location([source_from_hit(h) for h in hits])
-                yield sse("sources", sources)
-                messages = build_messages(course["title"], question, sources)
-                async for piece in llm.chat_stream(messages):
-                    answer_parts.append(piece)
-                    yield sse("token", piece)
-                yield sse("done", {"ok": True})
-            except LLMUnavailable as exc:
-                yield sse("error", {"detail": f"{exc} Prévenez l'équipe IA si le problème continue."})
-            except Exception as exc:  # noqa: BLE001
-                log.exception("Erreur pendant une question")
-                yield sse("error", {"detail": f"Erreur inattendue : {exc}"})
+                while True:
+                    try:
+                        item = await asyncio.wait_for(out.get(), timeout=HEARTBEAT_SECONDS)
+                    except asyncio.TimeoutError:
+                        yield b": en attente\n\n"
+                        continue
+                    if item is None:
+                        break
+                    yield sse(*item)
             finally:
-                answer = "".join(answer_parts).strip()
-                if answer:
-                    db.add_message(course_id, user["id"], "assistant", answer, sources)
+                # Page fermée ou connexion coupée : on arrête la rédaction pour libérer le modèle.
+                if not task.done():
+                    task.cancel()
 
         return StreamingResponse(
             events(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/api/courses/{course_id}/stop")
+    async def stop(course_id: str, user: dict = Depends(current_user)):
+        own_course(course_id, user)
+        current = running.get(user["id"])
+        if current and current[0] == course_id and not current[1].done():
+            current[1].cancel()
+            return {"stopped": True}
+        return {"stopped": False}
 
     # --- interface web ----------------------------------------------------
     if WEB_DIR.exists():

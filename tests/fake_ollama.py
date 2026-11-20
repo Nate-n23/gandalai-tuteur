@@ -5,12 +5,17 @@ Imite /api/tags, /api/embed et /api/chat (réponse en flux NDJSON). La réponse 
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DIM = 256
+# Pause entre deux mots de la réponse (secondes) : FAKE_OLLAMA_DELAY=0.3 simule une machine lente.
+DELAY = float(os.getenv("FAKE_OLLAMA_DELAY", "0.01"))
+# FAKE_OLLAMA_BAD_CITE=1 ajoute un renvoi vers une page inventée, pour voir le contrôle des citations.
+BAD_CITE = os.getenv("FAKE_OLLAMA_BAD_CITE", "") == "1"
 
 
 def vec(text: str) -> list[float]:
@@ -58,14 +63,20 @@ class Handler(BaseHTTPRequestHandler):
                 f"3. calcule les plus courts chemins avec l'algorithme de **Dijkstra** [{second}].\n\n"
                 f"Pour aller plus loin, relisez la partie sur les aires OSPF [{second}]."
             )
+            if BAD_CITE:
+                answer += " Voir aussi l'annexe [p. 999]."
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.end_headers()
-            for word in re.findall(r"\S+\s*", answer):
-                self.wfile.write((json.dumps({"message": {"role": "assistant", "content": word}, "done": False}) + "\n").encode())
-                self.wfile.flush()
-                time.sleep(0.01)
-            self.wfile.write((json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}) + "\n").encode())
+            try:
+                for word in re.findall(r"\S+\s*", answer):
+                    line = json.dumps({"message": {"role": "assistant", "content": word}, "done": False}) + "\n"
+                    self.wfile.write(line.encode())
+                    self.wfile.flush()
+                    time.sleep(DELAY)
+                self.wfile.write((json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}) + "\n").encode())
+            except (BrokenPipeError, ConnectionResetError):
+                print("réponse interrompue par le client", file=sys.stderr, flush=True)
             return
         self._json(404, {"error": "not found"})
 

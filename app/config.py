@@ -53,11 +53,22 @@ class Settings:
     qdrant_url: str = field(default_factory=lambda: _str("QDRANT_URL", ""))
     collection: str = field(default_factory=lambda: _str("QDRANT_COLLECTION", "tuteur_chunks"))
 
+    # Conversation : nombre d'échanges précédents donnés au modèle pour comprendre une question de suivi.
+    history_turns: int = field(default_factory=lambda: _int("HISTORY_TURNS", 2))
+
+    # Réponses rédigées en même temps ; les autres questions attendent leur tour.
+    max_parallel_answers: int = field(default_factory=lambda: _int("MAX_PARALLEL_ANSWERS", 1))
+
     # Limites
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 40))
     max_courses_per_user: int = field(default_factory=lambda: _int("MAX_COURSES_PER_USER", 10))
+    max_questions_per_hour: int = field(default_factory=lambda: _int("MAX_QUESTIONS_PER_HOUR", 40))
     allow_registration: bool = field(default_factory=lambda: _bool("ALLOW_REGISTRATION", True))
     session_days: int = field(default_factory=lambda: _int("SESSION_DAYS", 30))
+
+    # Sauvegardes : vide = dossier sauvegardes/ à côté du code.
+    backup_dir: Path = field(default_factory=lambda: Path(_str("BACKUP_DIR", str(BASE_DIR / "sauvegardes"))))
+    backups_to_keep: int = field(default_factory=lambda: _int("BACKUPS_TO_KEEP", 7))
 
     @property
     def uploads_dir(self) -> Path:

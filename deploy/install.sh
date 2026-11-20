@@ -77,8 +77,33 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+
+# Sauvegarde quotidienne de la base et des cours déposés (python -m app.admin sauvegarder).
+cat > "/etc/systemd/system/$SERVICE-sauvegarde.service" <<EOF
+[Unit]
+Description=GANDAL - Sauvegarde du tuteur
+
+[Service]
+Type=oneshot
+User=$RUN_USER
+WorkingDirectory=$REPO_DIR
+EnvironmentFile=$REPO_DIR/.env
+ExecStart=$REPO_DIR/.venv/bin/python -m app.admin sauvegarder
+EOF
+cat > "/etc/systemd/system/$SERVICE-sauvegarde.timer" <<EOF
+[Unit]
+Description=Sauvegarde quotidienne du tuteur (2 h 30)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1
+systemctl enable --now "$SERVICE-sauvegarde.timer" >/dev/null 2>&1
 systemctl restart "$SERVICE"
 
 for _ in $(seq 1 30); do
@@ -94,3 +119,4 @@ IP="$(hostname -I | awk '{print $1}')"
 printf '\nLe tuteur est en ligne : http://%s:%s\n' "$IP" "$PORT"
 echo "État des modèles : curl -s http://127.0.0.1:$PORT/api/health"
 echo "Test complet     : ./scripts/smoke_test.sh"
+echo "Sauvegardes      : chaque nuit à 2 h 30, dans ${BACKUP_DIR:-$REPO_DIR/sauvegardes}"

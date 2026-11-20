@@ -1,0 +1,10 @@
+cours;question;pages
+../tests/cours_exemple_routage.pdf;Quelle est la métrique utilisée par RIP ?;2
+../tests/cours_exemple_routage.pdf;Quel algorithme OSPF utilise-t-il pour calculer les plus courts chemins ?;3
+../tests/cours_exemple_routage.pdf;Quelle est la différence entre routage statique et routage dynamique ?;1
+../tests/cours_exemple_routage.pdf;À quoi sert l'aire 0 dans un domaine OSPF ?;4
+../tests/cours_exemple_routage.pdf;Comment limite-t-on les boucles de routage avec RIP ?;2
+../tests/cours_exemple_routage.pdf;Que font les routeurs de bordure de zone (ABR) ?;4
+../tests/cours_exemple_routage.pdf;Comment OSPF calcule-t-il le coût d'un lien ?;3
+../tests/cours_exemple_routage.pdf;Quelle est la capitale du Cameroun ?;hors
+../tests/cours_exemple_routage.pdf;Comment préparer un bon ndolé ?;hors

@@ -276,6 +276,7 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
         sources: list[dict] = []
         outcome = "error"
         ticket = None
+        first_token_ms = None
         db.add_message(course_id, user_id, "user", question)
         try:
             sources = await search(question, history, user_id, course_id)
@@ -286,6 +287,8 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
             out.put_nowait(("writing", {}))
             messages = build_messages(course["title"], question, sources, history)
             async for piece in llm.chat_stream(messages):
+                if first_token_ms is None:
+                    first_token_ms = int((time.monotonic() - started) * 1000)
                 parts.append(piece)
                 out.put_nowait(("token", piece))
             answer = "".join(parts).strip()
@@ -296,7 +299,7 @@ def create_app(settings: Settings | None = None, llm=None) -> FastAPI:
             outcome = "done"
             out.put_nowait(("done", {
                 "cited": kept > 0, "refusal": is_refusal(cleaned), "removed_citations": removed,
-                "duration_ms": int((time.monotonic() - started) * 1000),
+                "duration_ms": int((time.monotonic() - started) * 1000), "first_token_ms": first_token_ms,
             }))
         except asyncio.CancelledError:
             outcome = "stopped"
